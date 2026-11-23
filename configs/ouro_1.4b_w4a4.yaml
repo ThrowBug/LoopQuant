@@ -3,7 +3,7 @@ model_variant: Ouro-1.4B
 model_key: ouro_1.4b
 model_path: models/Ouro-1.4B
 num_loops: 4
-quantization: {weight_bits: 4, group_size: 32, activation_setting: w4a4}
+quantization: {weight_bits: 4, group_size: 128, activation_setting: w4a4}
 calibration: {dataset: wikitext2, split: train, num_samples: 128, sequence_length: 2048, seed: 0}
 method:
   cldc: {enabled: true, implementation: learned_rotation_group_aware_v2, learnable_rotation: true, rotation_block_size: 32, reordering: group_aware, reorder_max_passes: 3, optimization_steps: 80, learning_rate: 1.0e-2, robust_temperature: 0.1, lambda_sync: 0.1, lambda_reg: 1.0e-4}

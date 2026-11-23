@@ -81,7 +81,7 @@ class LowRankPipeline:
             "algorithm": "low_rank", "fake_quantization": True,
             "activation_allocation": list(model._loopquant_allocation),
             "weight_update": options["weight_update"], "iterations": options["iterations"],
-            "initialization": options["initialization"], "coordinate_sweeps": options["coordinate_sweeps"],
+            "initialization": options["initialization"],
             "low_rank_input": config.method["low_rank_input"],
             "stage_order": ["teacher_cache", "linear_statistics",
                             (f"alternating_{options['weight_update']}_weighted_svd" if rank

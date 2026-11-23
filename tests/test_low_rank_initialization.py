@@ -16,7 +16,7 @@ def test_zero_rank_skips_initialization_and_matches_quantized_first(monkeypatch,
 
     original, _, _, _, _, _, weights, stats = problem()
     options = {"weight_update": weight_update, "iterations": 2, "damp_percent": 0.001,
-               "loop_weights": weights.tolist(), "block_size": 6, "coordinate_sweeps": 1}
+               "loop_weights": weights.tolist(), "block_size": 6}
 
     def unexpected(*args, **kwargs):
         raise AssertionError("zero rank must not fit any low-rank matrices")

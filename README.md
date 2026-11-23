@@ -606,7 +606,7 @@ original LoopQuant `compiled`/`fast` modes are not enabled for this new method.
 No dependency changes or low-bit kernels are required for this path.
 
 Each of the seven attention/MLP projections contains one shared W4 group-wise base Q
-and T stored rank-k pairs B_j A_j. The default `quantization.group_size` is 32;
+and T stored rank-k pairs B_j A_j. The model YAML presets use `quantization.group_size: 128`;
 positive integers select that many input channels per weight/activation group, while
 `null` uses one full input-width group (per-token activations and per-output-channel
 weight rows). `method.rank_step` is k; `num_loops` is T.
@@ -651,7 +651,6 @@ method:
   solver:
     initialization: quantized_first # or low_rank_first
     weight_update: regression_gptq  # or residual_compensation
-    coordinate_sweeps: 1            # 0 disables fixed-grid Q refinement
     iterations: 3
     damp_percent: 0.001
     quantized_damping_target: update
@@ -706,7 +705,7 @@ Calibration and reuse:
 
 Raw teacher and clip caches remain reusable. Dual-input statistics use a new
 versioned key; older single-input moments cannot stand in for XX'/XZ'/R0X'.
-Sharing, rank, initialization, Q solver, refinement and damping do not alter the
+Sharing, rank, initialization, Q solver and damping do not alter the
 statistics key. `low_rank_input` does because it selects X or Z for the branch.
 
 The Q solvers share Gram S=sum_t lambda_t ZZ'/N and target
@@ -721,13 +720,8 @@ C=sum_t lambda_t(Y_t-L_t X_t)Z_t'/N:
   GPTQ rounding feedback. This avoids forming the full unrestricted solution.
   The update is inspired by GPTAQ; it is not its official input-neuron algorithm.
 
-Both solvers can run `coordinate_sweeps` fixed-grid refinement passes. Their actual
-per-row/group scales are returned by the quantizer; refinement never infers a
-new grid from the rounded weights. With P=C-QS (using regularized S/C), each column
-proposes RoundToGrid(q_j+P_j/S_jj), accepts non-increasing changes in the saved
-dtype, and updates P by a rank-one correction. Reports contain `q_unrefined_loss`,
-`q_loss`, `refined_weights` and final full-round `loss`. Refinement decreases its
-regularized Q subproblem; final selection still uses the unregularized full loss.
+Each solver returns Q directly for the subsequent low-rank update. Reports
+contain `q_loss` before the low-rank update and `loss` after the complete round.
 
 Independent low-rank fitting uses the Gram XX'/N+rho_t I and cross moment
 (Y_t-Q Z_t)X_t'/N+rho_t L_ref. Cholesky G gives M=C G^-T, then

@@ -7,7 +7,6 @@ import torch
 from ..grouping import GroupSize, validate_input_width
 from .quantization import gptq
 from .residual_compensation import residual_compensation
-from .refinement import refine_quantized
 from .rotation import inverse_block_hadamard_transform
 
 
@@ -304,9 +303,6 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
     initialization = options.get("initialization", "quantized_first")
     if initialization not in ("quantized_first", "low_rank_first"):
         raise ValueError("solver.initialization must be quantized_first or low_rank_first")
-    sweeps = options.get("coordinate_sweeps", 0)
-    if isinstance(sweeps, bool) or not isinstance(sweeps, int) or sweeps < 0:
-        raise ValueError("solver.coordinate_sweeps must be a nonnegative integer")
     weight_update = options["weight_update"]
     if weight_update not in ("regression_gptq", "residual_compensation"):
         raise ValueError("solver.weight_update must be regression_gptq or residual_compensation")
@@ -347,8 +343,6 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
     shared_cross = (crosses * weights[:, None, None]).sum(0)
     shared_factor, q_damping = regularized_cholesky(
         shared_hessian, options["damp_percent"], logger=logger, label=f"{label} shared Q")
-    regularized_hessian = shared_hessian.clone()
-    regularized_hessian.diagonal().add_(q_damping)
     inverse_factor64 = torch.linalg.cholesky(torch.cholesky_inverse(shared_factor), upper=True)
     inverse_factor = inverse_factor64.float()
     if weight_update != "residual_compensation":
@@ -437,25 +431,10 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
         if weight_update == "regression_gptq":
             continuous = q_reference + continuous_weight(adjusted, shared_factor)
             candidate = gptq(continuous, shared_hessian, bits=bits, group_size=group_size,
-                             block_size=options["block_size"], inverse_factor=inverse_factor,
-                             **({"return_scales": True} if sweeps else {}))
+                             block_size=options["block_size"], inverse_factor=inverse_factor)
         else:
             candidate = residual_compensation(original, adjusted, bits=bits, group_size=group_size,
-                                               block_size=options["block_size"], inverse_factor=inverse_factor64,
-                                               **({"return_scales": True} if sweeps else {}))
-        refined = 0
-        unrefined = candidate[0] if sweeps else candidate
-        q_unrefined_loss, _ = reconstruction_loss(
-            unrefined.to(dtype), a, b, stats, weights, reference=original, sharing=sharing)
-        if sweeps:
-            candidate, scales = candidate
-            if weight_update == "regression_gptq":
-                residual_gradient = adjusted + (q_reference - original) @ regularized_hessian
-            else:
-                residual_gradient = adjusted
-            candidate, refined = refine_quantized(
-                candidate.to(dtype), scales, regularized_hessian,
-                residual_gradient, reference=original, bits=bits, group_size=group_size, sweeps=sweeps)
+                                               block_size=options["block_size"], inverse_factor=inverse_factor64)
         # Match the final saved base dtype before computing its low-rank residual.
         candidate = candidate.to(dtype)
         q_loss, _ = reconstruction_loss(candidate, a, b, stats, weights, reference=original, sharing=sharing)
@@ -469,17 +448,16 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
         selected = loss < best[3]
         record = {"iteration": iteration, "loss": loss, "per_loop_loss": per_loop,
                   "accepted": accepted, "selected": selected, "q_loss": q_loss,
-                  "q_unrefined_loss": q_unrefined_loss, "previous_loss": previous_loss,
-                  "refined_weights": refined}
+                  "previous_loss": previous_loss}
         if sharing == "prefix":
             record["prefix_updates"] = low_rank_updates
         if iteration == 1:
             record["base_loss"] = q_loss
         history.append(record)
         if logger is not None:
-            logger.info("[LowRank] %s iteration=%d/%d q_loss=%.6g refined_q_loss=%.6g "
+            logger.info("[LowRank] %s iteration=%d/%d q_loss=%.6g "
                         "loss=%.6g accepted=%s selected=%s", label,
-                        iteration, options["iterations"], q_unrefined_loss, q_loss, loss, accepted, selected)
+                        iteration, options["iterations"], q_loss, loss, accepted, selected)
         if selected:
             best = candidate, next_a, next_b, loss, iteration
         if not accepted or loss == 0:
@@ -499,8 +477,7 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
               "rank_schedule": [(t + 1) * rank if sharing == "prefix" else rank for t in range(loops)],
               "quantized_damping_target": q_target, "low_rank_damping_target": low_rank_target,
               "q_damping": q_damping, "low_rank_damping": list(l_damping), "iterations": history}
-    report.update(initialization=initialization, initialization_report=initialization_report,
-                  coordinate_sweeps=sweeps)
+    report.update(initialization=initialization, initialization_report=initialization_report)
     if sharing == "prefix":
         report["prefix_group_damping"] = suffix_damping
     return q, a, b, report

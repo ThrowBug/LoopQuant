@@ -1,4 +1,4 @@
-"""Dual-input inference, fixed-grid refinement and snapshot compatibility."""
+"""Dual-input inference and snapshot compatibility."""
 
 import json
 
@@ -7,8 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from loopquant.low_rank.modules import LowRankLinear, wrap_linears, prepare_inference
-from loopquant.low_rank.quantization import gptq, quantize_activation
-from loopquant.low_rank.refinement import refine_quantized
+from loopquant.low_rank.quantization import quantize_activation
 from loopquant.low_rank.rotation import block_hadamard_transform, inverse_block_hadamard_transform
 from loopquant.checkpoint import save_quantized_checkpoint, load_quantized_checkpoint
 from test_low_rank import configuration, tiny, DATA
@@ -30,28 +29,6 @@ def test_forward_uses_the_declared_input(sharing, bits, mode):
         a, b = module.factors(loop)
         expected = F.linear(z, module.weight, module.bias) + F.linear(F.linear(x if mode == "full_precision" else z, a), b)
         torch.testing.assert_close(module.forward_at_loop(x, loop), expected)
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("group_size", [4, None])
-def test_refinement_uses_fixed_grids_and_decreases_saved_dtype_objective(dtype, group_size):
-    torch.manual_seed(387)
-    reference = torch.randn(5, 8, dtype=torch.float64)
-    inputs = torch.randn(8, 37, dtype=torch.float64)
-    h = inputs @ inputs.T / 37 + 0.02 * torch.eye(8, dtype=torch.float64)
-    c = torch.randn_like(reference) * 0.1
-    continuous = reference + torch.linalg.solve(h, c.T).T
-    inverse = torch.linalg.cholesky(torch.linalg.inv(h), upper=True)
-    q, scales = gptq(continuous, h, inverse_factor=inverse.float(), group_size=group_size, return_scales=True)
-    q = q.to(dtype)
-    result, _ = refine_quantized(q, scales, h, c, reference=reference, bits=4, group_size=group_size, sweeps=2)
-    def loss(w):
-        delta = w.double() - reference
-        return ((delta @ h) * delta).sum() - 2 * (delta * c).sum()
-    assert loss(result) <= loss(q) + 1e-12
-    same, changes = refine_quantized(q, scales, h, c, reference=reference, bits=4, group_size=group_size, sweeps=0)
-    assert changes == 0
-    torch.testing.assert_close(same, q, rtol=0, atol=0)
 
 
 def test_signed_rotation_inverse_is_not_a_second_forward_rotation():
@@ -94,9 +71,10 @@ def test_old_snapshot_missing_input_semantics_keeps_quantized_branch(tmp_path):
     method = manifest["quantization_config"]["method"]
     method.pop("low_rank_input")
     method["solver"].pop("initialization")
-    method["solver"].pop("coordinate_sweeps")
+    method["solver"]["coordinate_sweeps"] = 1  # saved by the removed fitting feature
     path.write_text(json.dumps(manifest), encoding="utf-8")
     restored, _ = load_quantized_checkpoint(directory, device="cpu", num_loops=2)
     assert restored._low_rank_config["method"]["low_rank_input"] == "quantized"
+    assert "coordinate_sweeps" not in restored._low_rank_config["method"]["solver"]
     with torch.no_grad():
         torch.testing.assert_close(restored(DATA).logits, expected, rtol=0, atol=0)

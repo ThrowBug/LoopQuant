@@ -25,6 +25,8 @@ def _checkpoint_config(values):
     # reinterpret their saved A/B as acting on original FP activations.
     method.setdefault("low_rank_input", "quantized")
     solver = method.get("solver", {})
+    # Obsolete fitting options do not affect the saved tensors or inference.
+    solver.pop("coordinate_sweeps", None)
     if "q_damping_target" in solver:
         solver.setdefault("quantized_damping_target", solver.pop("q_damping_target"))
     if solver.get("weight_update") == "gptaq":

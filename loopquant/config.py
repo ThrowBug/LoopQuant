@@ -67,7 +67,7 @@ LOW_RANK_DEFAULTS = {
     "rank_step": 16,
     "low_rank_input": "full_precision",
     "solver": {"weight_update": "regression_gptq", "iterations": 3, "damp_percent": 0.001,
-               "initialization": "quantized_first", "coordinate_sweeps": 1,
+               "initialization": "quantized_first",
                "quantized_damping_target": "update", "low_rank_damping_target": "update",
                "loop_weights": None, "block_size": 128, "statistics_tokens_per_loop": None,
                "svd_diagnostics": {"enabled": False, "top_multiplier": 1.2,
@@ -218,9 +218,6 @@ class LoopQuantConfig:
         solver = method["solver"]
         if solver["initialization"] not in ("quantized_first", "low_rank_first"):
             raise ValueError("solver.initialization must be quantized_first or low_rank_first")
-        sweeps = solver["coordinate_sweeps"]
-        if isinstance(sweeps, bool) or not isinstance(sweeps, int) or sweeps < 0:
-            raise ValueError("solver.coordinate_sweeps must be a nonnegative integer")
         if solver["weight_update"] not in {"regression_gptq", "residual_compensation"}:
             raise ValueError("solver.weight_update must be regression_gptq or residual_compensation")
         if not _positive_integer(solver["iterations"]):

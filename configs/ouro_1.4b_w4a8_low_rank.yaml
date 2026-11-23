@@ -4,7 +4,7 @@ model_variant: Ouro-1.4B
 model_key: ouro_1.4b
 model_path: models/Ouro-1.4B
 num_loops: 4
-quantization: {weight_bits: 4, group_size: 32, activation_setting: w4a8}
+quantization: {weight_bits: 4, group_size: 128, activation_setting: w4a8}
 calibration: {dataset: wikitext2, split: train, num_samples: 128, sequence_length: 2048, seed: 0, batch_size: 4, cache_dir: cache/calibration}
 method:
   sharing: independent
@@ -12,7 +12,6 @@ method:
   low_rank_input: full_precision
   solver:
     initialization: quantized_first
-    coordinate_sweeps: 1
     weight_update: regression_gptq
     iterations: 3
     damp_percent: 0.001
