@@ -4,6 +4,7 @@ accelerate
 datasets
 safetensors
 sentencepiece
+protobuf
 numpy
 pyyaml
 tqdm

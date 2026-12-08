@@ -30,18 +30,28 @@ def effective_group_size(group_size: GroupSize, in_features: int) -> int:
 
 
 def validate_input_width(in_features: int, group_size: GroupSize, *, name: str = "input width") -> None:
-    """Require exact groups for integer group sizes; null is always exact."""
+    """G128 accepts a zero-padded last group. Other integer sizes require exact groups."""
     if in_features <= 0:
         raise ValueError(f"{name} must be positive")
     validate_group_size(group_size)
-    if group_size is not None and in_features % group_size:
+    if group_size not in (None, 128) and in_features % group_size:
         raise ValueError(f"{name} {in_features} is not divisible by group_size {group_size}")
 
 
 def activation_group_count(in_features: int, group_size: GroupSize) -> int:
     """Number of activation groups in one token vector."""
     validate_input_width(in_features, group_size)
-    return 1 if group_size is None else in_features // group_size
+    return 1 if group_size is None else math.ceil(in_features / group_size)
+
+
+def pad_last_group(value, group_size):
+    """Pad only the group reduction. Model weights, Hessians and activations retain their width."""
+    width = value.shape[-1]
+    validate_input_width(width, group_size)
+    if group_size == 128 and width % group_size:
+        from torch.nn.functional import pad
+        return pad(value, (0, -width % group_size))
+    return value
 
 
 def output_group_count(out_features: int, in_features: int, group_size: GroupSize) -> int:

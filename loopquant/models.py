@@ -20,15 +20,26 @@ def detect_model_family(model_or_path: Any) -> str:
         return "ouro"
     if "nanbeige" in text or model_type == "nanbeige":
         return "nanbeige"
+    if "huginn" in text or model_type == "huginn_raven":
+        return "huginn"
     raise ValueError("unable to identify a supported looped model family")
 
 
 def configured_loop_count(config):
+    if config.model_type == "huginn_raven":
+        return int(config.loopquant_num_steps)
     if config.model_type == "nanbeige":
         return int(config.num_loops)
     if config.model_type == "ouro":
         return int(config.total_ut_steps)
     raise ValueError(f"unsupported recurrent architecture: {config.model_type}")
+
+
+def block_schedule(model, loops):
+    if model.config.model_type == "huginn_raven":
+        from .huginn import blocks_and_loops
+        return blocks_and_loops(model, loops)
+    return [(block, loops) for block in model.model.layers]
 
 
 def nanbeige_block_inputs(core, hidden, attention_mask=None):
@@ -128,7 +139,8 @@ def load_looped_transformer(
     if not path.exists() and (path.is_absolute() or str(model_path).startswith((".", "~"))):
         raise FileNotFoundError(f"model checkpoint does not exist: {path}")
     config = AutoConfig.from_pretrained(source, trust_remote_code=True)
-    if model_family and model_family.lower() != config.model_type:
+    declared = "huginn" if config.model_type == "huginn_raven" else config.model_type
+    if model_family and model_family.lower() != declared:
         raise ValueError(f"requested {model_family} but checkpoint declares {config.model_type}")
     if config.model_type == "ouro":
         config.total_ut_steps = int(num_loops)
@@ -136,7 +148,7 @@ def load_looped_transformer(
     elif config.model_type == "nanbeige":
         if config.num_loops != num_loops:
             raise ValueError("requested loop count differs from the Nanbeige checkpoint")
-    else:
+    elif declared != "huginn":
         raise ValueError(f"unsupported recurrent architecture: {config.model_type}")
     tokenizer = AutoTokenizer.from_pretrained(source, trust_remote_code=True, use_fast=True)
     model = AutoModelForCausalLM.from_pretrained(
@@ -160,6 +172,10 @@ def configure_looped_model(model, num_loops: int, *, quantization_hooks=True) ->
     """Attach Ouro execution wrappers without rotating weights or changing bits."""
     if int(num_loops) <= 0:
         raise ValueError("num_loops must be positive")
+    if model.config.model_type == "huginn_raven":
+        from .huginn import configure
+        configure(model, int(num_loops), quantization_hooks)
+        return
     if model.config.model_type == "nanbeige":
         # Nanbeige4.2-3B repeats the entire decoder with one residual stream.
         # LoopSplit, fused n-grams and cross-depth KV require different replay.

@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .grouping import GroupSize, effective_group_size, validate_input_width
+from .grouping import GroupSize, effective_group_size, pad_last_group, validate_input_width
 
 
 def round_ste(value: torch.Tensor) -> torch.Tensor:
@@ -32,14 +32,15 @@ def fake_quantize_groupwise(
     validate_input_width(width, group_size, name="last dimension")
     resolved = effective_group_size(group_size, width)
     original_dtype = value.dtype
-    grouped = value.float().reshape(-1, width // resolved, resolved)
+    padded = pad_last_group(value.float(), group_size)
+    grouped = padded.reshape(-1, padded.shape[-1] // resolved, resolved)
     ratio = torch.as_tensor(clip_ratio, device=grouped.device, dtype=grouped.dtype)
-    if ratio.ndim == 1 and ratio.numel() == width // resolved:
+    if ratio.ndim == 1 and ratio.numel() == grouped.shape[1]:
         ratio = ratio.reshape(1, -1, 1)
     qmax = 2 ** (int(bits) - 1) - 1
     scale = grouped.abs().amax(dim=-1, keepdim=True).clamp_min(eps) * ratio / qmax
     quantized = torch.clamp(round_ste(grouped / scale), -qmax, qmax) * scale
-    return quantized.reshape_as(value).to(original_dtype)
+    return quantized.reshape_as(padded)[..., :width].to(original_dtype)
 
 
 def fake_quantize_weight(weight: torch.Tensor, bits: int = 4, group_size: GroupSize = 32) -> torch.Tensor:
@@ -157,7 +158,7 @@ class GPTQWeightReconstruction:
                 divisor = local_inverse[offset, offset]
                 if (start + offset) % resolved_group_size == 0:
                     self.quantizer.find_params(
-                        weight[:, start + offset : start + offset + resolved_group_size]
+                        pad_last_group(weight[:, start + offset : start + offset + resolved_group_size], group_size)
                     )
                 quantized = self.quantizer.quantize(column[:, None]).flatten()
                 quantized_block[:, offset] = quantized
@@ -312,6 +313,14 @@ def rotate_ouro_backbone(model: nn.Module, seed: int = 42) -> torch.Tensor:
     """Apply the validated shared Ouro basis rotation used before CLDC/GPTQ."""
     if hasattr(model, "_loopquant_rotation"):
         return model._loopquant_rotation
+    if model.config.model_type == "huginn_raven":
+        from .huginn import bind_rotated_state, rotate
+        rotation = _random_hadamard_matrix(model.config.n_embd, next(model.parameters()).device, seed)
+        rotate(model, rotation)
+        model._loopquant_rotation = rotation
+        model._loopquant_rotation_seed = int(seed)
+        bind_rotated_state(model)
+        return rotation
     core = model.model
     hidden_size = int(model.config.hidden_size)
     rotation = _random_hadamard_matrix(hidden_size, next(model.parameters()).device, seed)
@@ -347,7 +356,7 @@ def rotate_ouro_backbone(model: nn.Module, seed: int = 42) -> torch.Tensor:
     return rotation
 
 
-TARGET_SUFFIXES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+TARGET_SUFFIXES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "injection_proj")
 
 
 class QuantizedLinear(nn.Module):

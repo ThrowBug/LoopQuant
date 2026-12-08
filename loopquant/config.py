@@ -194,8 +194,6 @@ class LoopQuantConfig:
 
     def _validate_low_rank(self):
         method = self.method
-        if self.model_family not in ("ouro", "nanbeige"):
-            raise ValueError(f"unsupported low_rank model family: {self.model_family}")
         if method["sharing"] not in {"prefix", "independent"}:
             raise ValueError("sharing must be prefix or independent")
         if method["low_rank_input"] not in {"full_precision", "quantized"}:

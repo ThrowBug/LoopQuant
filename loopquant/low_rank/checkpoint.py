@@ -8,7 +8,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, Genera
 
 from ..config import LoopQuantConfig
 from ..grouping import validate_group_size
-from ..models import configure_looped_model, configured_loop_count
+from ..models import block_schedule, configure_looped_model, configured_loop_count
 from .modules import LowRankLinear, wrap_linears, prepare_inference
 from .quantization import activation_bits
 
@@ -47,7 +47,8 @@ def save_checkpoint(model, tokenizer, path, *, quantization_config=None, max_sha
         raise ValueError("max_shard_bytes must be positive")
     config = _checkpoint_config(quantization_config or model._low_rank_config)
     modules = [module for module in model.modules() if isinstance(module, LowRankLinear)]
-    if not modules or any(module.num_loops != config.num_loops for module in modules):
+    if not modules or any(module.num_loops != loops for block, loops in block_schedule(model, config.num_loops)
+                          for module in block.modules() if isinstance(module, LowRankLinear)):
         raise ValueError("low_rank structure does not match checkpoint configuration")
     bits = activation_bits(config)
     allocation = (bits,) * config.num_loops

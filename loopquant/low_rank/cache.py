@@ -10,11 +10,13 @@ import re
 import tempfile
 import time
 
+import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 
 from ..evaluation_results import save_json
 from ..data import tokenizer_fingerprint
+from ..models import block_schedule
 from .adapter import run_block
 from .modules import TARGETS
 from .quantization import activation_bits, fit_clip, quantize_activation
@@ -67,6 +69,7 @@ class TeacherCache:
 
 @torch.no_grad()
 def prepare_teacher_cache(model, tokenizer, sequences, config, device, logger):
+    schedule = block_schedule(model, config.num_loops)
     logger.info("[LowRank] Fingerprinting FP teacher weights and calibration tokens")
     batch_size = min(config.calibration["batch_size"], len(sequences))
     digest = hashlib.sha256()
@@ -103,7 +106,7 @@ def prepare_teacher_cache(model, tokenizer, sequences, config, device, logger):
     with tempfile.TemporaryDirectory(prefix=".teacher-", dir=directory.parent) as temporary:
         staging = Path(temporary)
         manifest = {"identity": identity, "files": {}, "num_samples": len(sequences),
-                    "num_blocks": len(model.model.layers), "num_loops": config.num_loops,
+                    "num_blocks": len(schedule), "num_loops": config.num_loops,
                     "collection_batch_size": batch_size}
 
         def write(name, tensors):
@@ -121,8 +124,8 @@ def prepare_teacher_cache(model, tokenizer, sequences, config, device, logger):
         pending, counters, handles = {}, {}, []
         writes = deque()
         sample = 0
-        logger.info("[LowRank] Caching original projection weights: %d blocks", len(model.model.layers))
-        for index, block in enumerate(model.model.layers):
+        logger.info("[LowRank] Caching original projection weights: %d blocks", len(schedule))
+        for index, (block, _) in enumerate(schedule):
             linears = original_linears(block)
             if not linears:
                 raise ValueError(f"block {index} has no supported projection linears")
@@ -163,7 +166,7 @@ def prepare_teacher_cache(model, tokenizer, sequences, config, device, logger):
                     counters.clear()
                     ids = sequences[sample:sample + batch_size].to(device)
                     model(input_ids=ids, **forward_options)
-                    if any(counters.get(index) != config.num_loops for index in range(len(model.model.layers))):
+                    if any(counters.get(index) != loops for index, (_, loops) in enumerate(schedule)):
                         raise ValueError("teacher did not execute every configured loop/block")
                     completed = sample + len(ids)
                     logger.info("[LowRank] FP samples=%d/%d elapsed=%.1fs (disk writes may be pending)",
@@ -209,7 +212,7 @@ def _save_stat(path, tensors, description):
 @torch.no_grad()
 def _replay_teacher(model, block_index, teacher, config, device, observe):
     """Replay only the FP block, with the original collection batch shapes."""
-    block = model.model.layers[block_index]
+    block = block_schedule(model, config.num_loops)[block_index][0]
     cap = config.method["solver"]["statistics_tokens_per_loop"]
     batch_size = teacher.manifest.get("collection_batch_size", 1)
     loop, total = 0, 0
@@ -257,7 +260,7 @@ def block_statistics(model, block_index, teacher, config, device):
     filename = f"block_{block_index:03d}.safetensors"
     cpath = teacher.directory / "activation_clip" / fingerprint(description) / filename
     clips = _load_stat(cpath, description)
-    modules = original_linears(model.model.layers[block_index])
+    modules = original_linears(block_schedule(model, config.num_loops)[block_index][0])
     if rotation_enabled:
         for module in modules.values():
             validate_block_hadamard(module.in_features, rotation_block_size)
@@ -294,14 +297,25 @@ def block_statistics(model, block_index, teacher, config, device):
         return {name: {field: cached[f"{name}.{field}"] for field in fields} for name in modules}, clips
 
     loops = config.num_loops
+    # The six Raven passes need more FP64 moments than fit on one A800.
+    # Replay already visits loops in order, so only the active loop needs VRAM.
+    stream_loops = config.model_family == "huginn" and torch.device(device).type == "cuda"
+    def allocate(*shape, dtype=torch.float64):
+        if not stream_loops:
+            return torch.zeros(shape, device=device, dtype=dtype)
+        # Keep large banks file-backed and reclaimable under the job's host RAM limit.
+        with tempfile.TemporaryFile(dir=teacher.directory) as scratch:
+            np_dtype = np.float64 if dtype == torch.float64 else np.int64
+            return torch.from_numpy(np.memmap(scratch, dtype=np_dtype, mode="w+", shape=shape))
+
     statistics = {name: {
-        "hessian": torch.zeros(loops, module.in_features, module.in_features, device=device, dtype=torch.float64),
-        "residual_cross": torch.zeros(loops, module.out_features, module.in_features, device=device, dtype=torch.float64),
-        "low_rank_hessian": torch.zeros(loops, module.in_features, module.in_features, device=device, dtype=torch.float64),
-        "input_cross": torch.zeros(loops, module.in_features, module.in_features, device=device, dtype=torch.float64),
-        "low_rank_cross": torch.zeros(loops, module.out_features, module.in_features, device=device, dtype=torch.float64),
-        "residual_energy": torch.zeros(loops, device=device, dtype=torch.float64),
-        "num_tokens": torch.zeros(loops, device=device, dtype=torch.int64),
+        "hessian": allocate(loops, module.in_features, module.in_features),
+        "residual_cross": allocate(loops, module.out_features, module.in_features),
+        "low_rank_hessian": allocate(loops, module.in_features, module.in_features),
+        "input_cross": allocate(loops, module.in_features, module.in_features),
+        "low_rank_cross": allocate(loops, module.out_features, module.in_features),
+        "residual_energy": allocate(loops),
+        "num_tokens": allocate(loops, dtype=torch.int64),
     } for name, module in modules.items()}
     device_clips = {name: value.to(device) for name, value in clips.items()}
     teacher_weights = teacher.weights(block_index)
@@ -315,7 +329,28 @@ def block_statistics(model, block_index, teacher, config, device):
             reference = rotate_weight(reference, rotation_block_size, rotation_seed)
         references[name] = reference.double()
 
+    active = {}
+    active_loop = None
+
+    def flush():
+        for name, entries in active.items():
+            count = entries["num_tokens"].item()
+            if count == 0:
+                raise ValueError("no calibration tokens collected for a loop")
+            for field, tensor in entries.items():
+                if field != "num_tokens":
+                    tensor.div_(count)
+                statistics[name][field][active_loop].copy_(tensor)
+        active.clear()
+
     def collect_statistics(name, module, loop, value, target):
+        nonlocal active_loop
+        if stream_loops and loop != active_loop:
+            flush()
+            active_loop = loop
+        if stream_loops and name not in active:
+            active[name] = {key: torch.zeros_like(tensor[loop], device=device)
+                            for key, tensor in statistics[name].items()}
         x = value.double()
         if rotation_enabled:
             value = block_hadamard_transform(value, rotation_block_size, rotation_seed)
@@ -326,16 +361,19 @@ def block_statistics(model, block_index, teacher, config, device):
         if module.bias is not None:
             y = y - module.bias.double()
         residual = y - z @ references[name].T
-        current = statistics[name]
-        current["hessian"][loop].addmm_(z.T, z)
-        current["residual_cross"][loop].addmm_(residual.T, z)
-        current["low_rank_hessian"][loop].addmm_(x.T, x)
-        current["input_cross"][loop].addmm_(x.T, z)
-        current["low_rank_cross"][loop].addmm_(residual.T, x)
-        current["residual_energy"][loop] += residual.square().sum()
-        current["num_tokens"][loop] += len(z)
+        current = active[name] if stream_loops else {key: tensor[loop] for key, tensor in statistics[name].items()}
+        current["hessian"].addmm_(z.T, z)
+        current["residual_cross"].addmm_(residual.T, z)
+        current["low_rank_hessian"].addmm_(x.T, x)
+        current["input_cross"].addmm_(x.T, z)
+        current["low_rank_cross"].addmm_(residual.T, x)
+        current["residual_energy"].add_(residual.square().sum())
+        current["num_tokens"].add_(len(z))
 
     _replay_teacher(model, block_index, teacher, config, device, collect_statistics)
+    flush()
+    if stream_loops:
+        return statistics, clips
     for current in statistics.values():
         counts = current["num_tokens"]
         if (counts == 0).any():

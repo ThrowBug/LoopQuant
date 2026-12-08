@@ -193,6 +193,9 @@ def _publish_checkpoint(model, tokenizer, target, state, manifest, max_shard_byt
 
 def _restore_structure(model, manifest):
     """Create wrappers only: saved weights already contain every transformation."""
+    if model.config.model_type == "huginn_raven":
+        from .huginn import prepare_projections
+        prepare_projections(model)
     for spec in manifest["rotated_norms"]:
         path = spec["path"]
         model.set_submodule(path, _RotatedRMSNorm(
@@ -310,6 +313,9 @@ def load_quantized_checkpoint(path, *, device="cuda:0", num_loops=None):
         model._loopquant_model_path = str(directory)
         model._loopquant_allocation = tuple(allocation)
         configure_looped_model(model, loops)
+        if config.model_type == "huginn_raven" and manifest["has_rotation"]:
+            from .huginn import bind_rotated_state
+            bind_rotated_state(model)
         if manifest["has_lctc"]:
             cgb = model.lctc_cgb
             del model.lctc_cgb

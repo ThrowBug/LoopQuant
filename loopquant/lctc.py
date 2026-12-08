@@ -25,6 +25,7 @@ from .grouping import (
     activation_group_count,
     effective_group_size,
     output_group_count,
+    pad_last_group,
     validate_group_size,
     validate_input_width,
 )
@@ -106,7 +107,8 @@ class LoopConditionedCGB(nn.Module):
             input_groups = activation_group_count(module.in_features, group_size)
             output_groups = output_group_count(module.out_features, module.in_features, group_size)
             output_group_size = 1 if group_size is None else group_size
-            for loop_id in range(int(num_loops)):
+            static_block = name.startswith(("transformer.prelude.", "transformer.coda."))
+            for loop_id in range(1 if static_block else int(num_loops)):
                 specs.append(
                     _CGBSpec(
                         module_name=module.name or name,
@@ -177,16 +179,17 @@ def _fake_quantize_with_group_clip(
     width = value.shape[-1]
     validate_input_width(width, group_size, name="last dimension")
     resolved = effective_group_size(group_size, width)
-    groups = width // resolved
+    padded = pad_last_group(value.float(), group_size)
+    groups = padded.shape[-1] // resolved
     if clip.numel() != groups:
         raise ValueError(f"clip group count {clip.numel()} does not match {groups}")
     original_dtype = value.dtype
-    grouped = value.float().reshape(-1, groups, resolved)
+    grouped = padded.reshape(-1, groups, resolved)
     ratio = clip.to(value.device).reshape(1, groups, 1)
     qmax = 2 ** (int(bits) - 1) - 1
     scale = grouped.abs().amax(-1, keepdim=True).clamp_min(eps) * ratio / qmax
     quantized = torch.clamp(round_ste(grouped / scale), -qmax, qmax) * scale
-    return quantized.reshape_as(value).to(original_dtype)
+    return quantized.reshape_as(padded)[..., :width].to(original_dtype)
 
 
 class _LCTCRuntime:
@@ -326,6 +329,9 @@ class _LoopMetadata:
 
 
 def _prepare_loop_inputs(model, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None):
+    if model.config.model_type == "huginn_raven":
+        from .huginn import prepare_trajectory
+        return prepare_trajectory(model, input_ids)
     core = model.model
     embeddings = core.embed_tokens(input_ids)
     if getattr(model.config, "model_type", None) == "nanbeige":
@@ -351,6 +357,13 @@ def _prepare_loop_inputs(model, input_ids: torch.Tensor, attention_mask: torch.T
 
 
 def _run_one_loop(model, state: torch.Tensor, loop_id: int, metadata: _LoopMetadata) -> torch.Tensor:
+    if model.config.model_type == "huginn_raven":
+        from .huginn import run_step
+        runtime = ACTIVE_LCTC_RUNTIME.get()
+        def recurrent(value):
+            with _activate_runtime(runtime):
+                return run_step(model, value, loop_id, metadata)
+        return checkpoint(recurrent, state, use_reentrant=False) if torch.is_grad_enabled() else recurrent(state)
     hidden = state
     core = model.model
     for layer in core.layers[: core.config.num_hidden_layers]:
@@ -382,9 +395,9 @@ def _run_one_loop(model, state: torch.Tensor, loop_id: int, metadata: _LoopMetad
 
 
 def _run_trajectory(model, input_ids: torch.Tensor, runtime: _LCTCRuntime | None = None):
-    state, metadata = _prepare_loop_inputs(model, input_ids)
     entries, outputs = [], []
     with _activate_runtime(runtime):
+        state, metadata = _prepare_loop_inputs(model, input_ids)
         for loop_id in range(configured_loop_count(model.config)):
             entries.append(state)
             state = _run_one_loop(model, state, loop_id, metadata)
@@ -392,11 +405,18 @@ def _run_trajectory(model, input_ids: torch.Tensor, runtime: _LCTCRuntime | None
     return entries, outputs, metadata
 
 
+def _trajectory_logits(model, state, runtime=None):
+    if model.config.model_type == "huginn_raven":
+        with _activate_runtime(runtime):
+            return model.predict_from_latents(state).logits
+    return model.lm_head(state)
+
+
 def _run_suffix(model, state: torch.Tensor, start_loop: int, metadata: _LoopMetadata) -> torch.Tensor:
     hidden = state
     for loop_id in range(int(start_loop), configured_loop_count(model.config)):
         hidden = _run_one_loop(model, hidden, loop_id, metadata)
-    return model.lm_head(hidden)
+    return _trajectory_logits(model, hidden)
 
 
 def _token_mask(input_ids: torch.Tensor) -> torch.Tensor:
@@ -502,7 +522,7 @@ def calibrate_loop_conditioned_task_parameters(
             ]
             student_entries, _, student_metadata = _run_trajectory(student, input_ids, runtime)
             teacher_entries, teacher_outputs, teacher_metadata = _run_trajectory(teacher, input_ids)
-            teacher_logits = teacher.lm_head(teacher_outputs[-1])
+            teacher_logits = _trajectory_logits(teacher, teacher_outputs[-1])
             anchor, secant = objective(
                 student, teacher, runtime, teacher_entries[loop_id],
                 student_entries[loop_id] - teacher_entries[loop_id], loop_id, alpha,
@@ -525,9 +545,9 @@ def calibrate_loop_conditioned_task_parameters(
         optimizer.zero_grad(set_to_none=True)
         with torch.no_grad():
             teacher_entries, teacher_outputs, teacher_metadata = _run_trajectory(teacher, input_ids)
-            teacher_logits = teacher.lm_head(teacher_outputs[-1]).detach()
+            teacher_logits = _trajectory_logits(teacher, teacher_outputs[-1]).detach()
         student_entries, student_outputs, student_metadata = _run_trajectory(student, input_ids, runtime)
-        student_logits = student.lm_head(student_outputs[-1])
+        student_logits = _trajectory_logits(student, student_outputs[-1], runtime)
         kl, nll = _distillation_terms(student_logits, teacher_logits, input_ids)
         anchor, secant = objective(
             student, teacher, runtime, teacher_entries[loop_id],

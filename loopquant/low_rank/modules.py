@@ -7,10 +7,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..grouping import GroupSize, validate_input_width
+from ..models import block_schedule
 from .quantization import activation_bits, quantize_activation
 from .rotation import block_hadamard_transform, validate_block_hadamard
 
-TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+from ..quantization import TARGET_SUFFIXES as TARGETS
 
 
 class LowRankLinear(nn.Module):
@@ -93,6 +94,11 @@ def iter_linears(block):
 
 def bind_loop_indices(model):
     """Bind Ouro current_ut locally, without the original quantization context."""
+    if model.config.model_type == "huginn_raven":
+        core = model.transformer
+        model._huginn_low_rank_linears = tuple(m for block in (core.adapter, *core.core_block)
+                                              for _, m in iter_linears(block))
+        return
     for block in model.model.layers:
         if getattr(block, "_low_rank_bound", False):
             continue
@@ -115,16 +121,19 @@ def bind_loop_indices(model):
 
 
 def wrap_linears(model, config):
+    if model.config.model_type == "huginn_raven":
+        from ..huginn import prepare_projections
+        prepare_projections(model)
     bits = activation_bits(config)
     rotation = config.method.get("rotation", {})
     rotation_enabled = bool(rotation.get("enabled", False))
     rotation_block_size = int(rotation.get("block_size", 32))
     rotation_seed = int(rotation.get("seed", 42))
-    for block in model.model.layers:
+    for block, loops in block_schedule(model, config.num_loops):
         for name, module in list(block.named_modules()):
             if isinstance(module, nn.Linear) and name.rsplit(".", 1)[-1] in TARGETS:
                 block.set_submodule(name, LowRankLinear(
-                    module, num_loops=config.num_loops, rank_step=config.method["rank_step"],
+                    module, num_loops=loops, rank_step=config.method["rank_step"],
                     sharing=config.method["sharing"], activation_bits=bits,
                     group_size=config.quantization["group_size"],
                     rotation_enabled=rotation_enabled,

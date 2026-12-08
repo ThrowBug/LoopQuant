@@ -1,0 +1,27 @@
+algorithm: low_rank
+model_family: huginn
+model_variant: Huginn-0125 (6-step)
+model_key: huginn_0125
+model_path: models/huginn-0125
+num_loops: 6
+quantization: {weight_bits: 4, group_size: 128, activation_setting: w4a4}
+calibration: {dataset: wikitext2, split: train, num_samples: 128, sequence_length: 2048, seed: 0, batch_size: 4, cache_dir: cache/calibration}
+method:
+  sharing: prefix
+  rank_step: 16
+  low_rank_input: full_precision
+  solver:
+    initialization: conditional_prefix
+    weight_update: regression_gptq
+    iterations: 3
+    damp_percent: 0.001
+    quantized_damping_target: update
+    low_rank_damping_target: update
+    loop_weights: null
+    block_size: 128
+    statistics_tokens_per_loop: null
+    svd_diagnostics: {enabled: true, top_multiplier: 1.2, max_calls_per_linear: 0}
+  activation: {clip_min: 0.5, clip_max: 1.0, clip_step: 0.01}
+  rotation: {enabled: true, block_size: 32, seed: 42}
+  channel_scaling: {enabled: false}
+output_dir: outputs/huginn_6step_w4a4_low_rank_rotation

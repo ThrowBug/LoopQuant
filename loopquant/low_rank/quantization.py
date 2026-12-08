@@ -2,7 +2,7 @@
 
 import torch
 
-from ..grouping import GroupSize, effective_group_size, validate_input_width
+from ..grouping import GroupSize, effective_group_size, pad_last_group, validate_input_width
 
 
 def activation_bits(config):
@@ -16,11 +16,12 @@ def quantize_activation(value, bits, group_size: GroupSize = 32, clip=1.0):
     width = value.shape[-1]
     validate_input_width(width, group_size, name="activation width")
     resolved = effective_group_size(group_size, width)
-    grouped = value.float().reshape(*value.shape[:-1], -1, resolved)
+    padded = pad_last_group(value.float(), group_size)
+    grouped = padded.reshape(*value.shape[:-1], -1, resolved)
     maximum = 2 ** (int(bits) - 1) - 1
     scale = grouped.abs().amax(-1, keepdim=True).clamp_min(1e-8) * clip / maximum
     result = (grouped / scale).round().clamp(-maximum, maximum) * scale
-    return result.reshape_as(value).to(value.dtype)
+    return result.reshape_as(padded)[..., :width].to(value.dtype)
 
 
 def fit_clip(value, bits, group_size: GroupSize, ratios):
@@ -67,6 +68,7 @@ def gptq(weight, hessian, *, bits=4, group_size: GroupSize = 32, block_size=128,
                     # The tail lives outside this block and has not received
                     # its pending feedback. Fit one grid to the current group.
                     group[:, overlap:] -= errors[:, :local] @ inverse[start:column, stop:column + group.shape[1]]
+                group = pad_last_group(group, group_size)
                 base = group.abs().amax(1).clamp_min(1e-8) / qmax
                 candidates = base[:, None] * torch.linspace(1.0, 0.8, 20, device=work.device)[None, :]
                 error = ((group[:, None, :] / candidates[:, :, None]).round().clamp(-qmax, qmax)

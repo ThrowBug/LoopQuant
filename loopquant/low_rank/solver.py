@@ -10,6 +10,28 @@ from .residual_compensation import residual_compensation
 from .rotation import inverse_block_hadamard_transform
 
 
+class _DeviceMoments:
+    """Transfer one loop's FP64 matrix from the host-backed bank on demand."""
+
+    def __init__(self, bank, device):
+        self.bank, self.device = bank, device
+
+    def __len__(self):
+        return len(self.bank)
+
+    def __getitem__(self, index):
+        return self.bank[index].to(device=self.device, dtype=torch.float64)
+
+
+def _weighted_moment(bank, weights, start=0):
+    if isinstance(bank, torch.Tensor):
+        return (weights[start:, None, None] * bank[start:]).sum(0)
+    result = bank[start].mul(float(weights[start]))
+    for loop in range(start + 1, len(bank)):
+        result.add_(bank[loop], alpha=float(weights[loop]))
+    return result
+
+
 def regularized_cholesky(hessian, damp_percent, *, logger=None, label=""):
     """Factor in FP64, with bounded, explicitly reported stability retries."""
     matrix = hessian.double()
@@ -88,12 +110,11 @@ def _conditional_prefix(original, stats, weights, shared_cross, shared_factor, a
     remaining_z_cross = shared_cross.clone()
     prefix = torch.zeros_like(original)
     for group in range(len(a)):
-        coefficients = weights[group:, None, None]
-        suffix_h = (coefficients * hx[group:]).sum(0)
-        mixed = (coefficients * xz[group:]).sum(0)
+        suffix_h = _weighted_moment(hx, weights, group)
+        mixed = _weighted_moment(xz, weights, group)
         projection = continuous_weight(mixed, shared_factor)
         conditional_h = suffix_h - projection @ mixed.T
-        target = (coefficients * cx[group:]).sum(0) - prefix @ suffix_h
+        target = _weighted_moment(cx, weights, group) - prefix @ suffix_h
         target -= remaining_z_cross @ projection.T
         group_label = f"{label} phase=initialization prefix_group={group + 1}"
         factor, _ = regularized_cholesky(conditional_h, damp, logger=logger, label=group_label)
@@ -327,7 +348,7 @@ def reconstruction_loss(weight, a, b, statistics, loop_weights, *, reference, sh
 
 @torch.no_grad()
 def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: GroupSize = 32,
-                 sharing="independent", logger=None, label="", rotation=None):
+                 sharing="independent", logger=None, label="", rotation=None, stream_statistics=False):
     """Fit shared Q with independent corrections or cumulative rank-k increments."""
     if sharing not in ("independent", "prefix"):
         raise ValueError("sharing must be independent or prefix")
@@ -357,12 +378,17 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
         raise ValueError("solve_linear weight must be a matrix")
     validate_input_width(weight.shape[1], group_size, name=f"{label or 'linear'} weight width")
     device, dtype = weight.device, weight.dtype
-    stats = {name: value.to(device=device, dtype=torch.float64) for name, value in statistics.items()}
+    stats = {name: (_DeviceMoments(value, device) if stream_statistics and value.ndim == 3
+                    else value.to(device=device, dtype=torch.float64)) for name, value in statistics.items()}
     hessians, crosses = stats["hessian"], stats["residual_cross"]
     low_hessians, input_crosses, low_crosses = _low_rank_statistics(stats)
-    if not all(torch.isfinite(value).all() for value in (low_hessians, input_crosses, low_crosses)):
+    def finite(value):
+        if isinstance(value, _DeviceMoments):
+            return all(torch.isfinite(value[t]).all() for t in range(len(value)))
+        return torch.isfinite(value).all()
+    if not all(finite(value) for value in (low_hessians, input_crosses, low_crosses)):
         raise ValueError("non-finite dual-input calibration statistics")
-    if not all(torch.isfinite(stats[key]).all() for key in ("residual_cross", "residual_energy")):
+    if not all(finite(stats[key]) for key in ("residual_cross", "residual_energy")):
         raise ValueError(f"non-finite calibration residual statistics: {label}")
     original = weight.detach().double()
     loops = len(hessians)
@@ -373,8 +399,8 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
         raise ValueError("active low-rank schedule exceeds the linear dimensions")
     weights = torch.tensor(options["loop_weights"] or [1.0] * loops, device=device, dtype=torch.float64)
     weights /= weights.sum()
-    shared_hessian = (hessians * weights[:, None, None]).sum(0)
-    shared_cross = (crosses * weights[:, None, None]).sum(0)
+    shared_hessian = _weighted_moment(hessians, weights)
+    shared_cross = _weighted_moment(crosses, weights)
     shared_factor, q_damping = regularized_cholesky(
         shared_hessian, options["damp_percent"], logger=logger, label=f"{label} shared Q")
     inverse_factor64 = torch.linalg.cholesky(torch.cholesky_inverse(shared_factor), upper=True)
@@ -390,7 +416,7 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
         factors, l_damping = zip(*(regularized_cholesky(
             h, options["damp_percent"], logger=logger, label=f"{label} loop={loop + 1}")
             for loop, h in enumerate(low_hessians)))
-    whitening = _whitening_plan(stats, weights, factors, l_damping, sharing) if rank else []
+    whitening = _whitening_plan(stats, weights, factors, l_damping, sharing) if rank and not stream_statistics else None
 
     # GPTQ (plus weight-error SVD when enabled) participates in selection too. It uses
     # the same Z Gram and clip as the alternating candidates (not the old X Gram).

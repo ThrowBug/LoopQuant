@@ -9,6 +9,9 @@ from ..models import nanbeige_block_inputs
 
 
 def run_block(model, block, hidden, loop):
+    if model.config.model_type == "huginn_raven":
+        from ..huginn import replay
+        return replay(model, block, hidden)
     core = model.model
     if model.config.model_type == "nanbeige":
         return block(hidden, loop_idx=int(loop), **nanbeige_block_inputs(core, hidden))[0]

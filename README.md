@@ -1,9 +1,16 @@
 # LoopQuant
 
-Loop-aware post-training quantization for Ouro, with independent checkpoint and
-model-quality evaluation routes. Current model adapters validate Ouro-1.4B and
-Ouro-2.6B. Nanbeige/Huginn YAMLs remain historical configurations; their adapters
-are not implemented.
+The Hugging Face quantization and evaluation paths support Ouro-1.4B,
+Ouro-2.6B, the two-pass Nanbeige4.2-3B checkpoint and six-step Huginn-0125. For each model, the
+`*_w4a4.yaml` configuration runs LoopQuant and
+`*_w4a4_low_rank_rotation.yaml` runs the rotated conditional-prefix solver.
+Both use a quantization group size of 128.
+
+Huginn uses one prefix increment for each prelude and coda projection and six
+for each recurrent projection, including the injection layer. The quantizers
+zero-pad the last group when computing its scale, then return the original
+width. A 5280-wide projection has 41 full groups and a final group with 32 real
+channels.
 
 ## Setup
 
