@@ -8,7 +8,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, Genera
 
 from ..config import LoopQuantConfig
 from ..grouping import validate_group_size
-from ..models import configure_looped_model
+from ..models import configure_looped_model, configured_loop_count
 from .modules import LowRankLinear, wrap_linears, prepare_inference
 from .quantization import activation_bits
 
@@ -55,7 +55,7 @@ def save_checkpoint(model, tokenizer, path, *, quantization_config=None, max_sha
     rotation_enabled = bool(rotation.get("enabled", False))
     rotation_block_size = int(rotation.get("block_size", 32))
     rotation_seed = int(rotation.get("seed", 42))
-    if (model.config.total_ut_steps != config.num_loops or tuple(model._loopquant_allocation) != allocation
+    if (configured_loop_count(model.config) != config.num_loops or tuple(model._loopquant_allocation) != allocation
             or any(module.sharing != config.method["sharing"] or module.rank_step != config.method["rank_step"]
                    or module.group_size != config.quantization["group_size"] or module.activation_bits != bits
                    or module.rotation_enabled != rotation_enabled
@@ -147,7 +147,7 @@ def restore_structure(model, manifest):
 def load_checkpoint(directory, manifest, *, device):
     from ..checkpoint import restore_checkpoint_tensors
     config = AutoConfig.from_pretrained(directory, trust_remote_code=True, local_files_only=True)
-    if config.model_type != "ouro" or config.total_ut_steps != manifest["num_loops"]:
+    if configured_loop_count(config) != manifest["num_loops"]:
         raise ValueError("low_rank model config and saved loop count disagree")
     with init_empty_weights(include_buffers=False):
         model = AutoModelForCausalLM.from_config(config, trust_remote_code=True,

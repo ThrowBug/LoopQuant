@@ -102,7 +102,7 @@ def bind_loop_indices(model):
         def bind(function, linears):
             @wraps(function)
             def forward(*args, **kwargs):
-                loop = int(kwargs.get("current_ut", 0))
+                loop = int(kwargs.get("current_ut", kwargs.get("loop_idx", 0)))
                 for linear in linears:
                     if not 0 <= loop < linear.num_loops:
                         raise ValueError("current_ut is outside the saved loop range")

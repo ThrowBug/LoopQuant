@@ -29,6 +29,7 @@ from .grouping import (
     validate_input_width,
 )
 from .quantization import QUANTIZATION_CONTEXT, QuantizedLinear, round_ste
+from .models import configured_loop_count, nanbeige_block_inputs
 
 
 _GROUP_SIZE_UNSET = object()
@@ -327,6 +328,8 @@ class _LoopMetadata:
 def _prepare_loop_inputs(model, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None):
     core = model.model
     embeddings = core.embed_tokens(input_ids)
+    if getattr(model.config, "model_type", None) == "nanbeige":
+        return embeddings, nanbeige_block_inputs(core, embeddings, attention_mask)
     cache_position = torch.arange(embeddings.shape[1], device=embeddings.device)
     position_ids = cache_position.unsqueeze(0)
     implementation = importlib.import_module(type(core).__module__)
@@ -357,6 +360,8 @@ def _run_one_loop(model, state: torch.Tensor, loop_id: int, metadata: _LoopMetad
             # Checkpoint recomputation occurs after the surrounding context
             # manager has exited, so restore the same static LCTC runtime.
             with _activate_runtime(runtime):
+                if getattr(model.config, "model_type", None) == "nanbeige":
+                    return current_layer(value, loop_idx=int(loop_id), **metadata)[0]
                 return current_layer(
                     value,
                     attention_mask=metadata.causal_masks[current_layer.attention_type],
@@ -380,7 +385,7 @@ def _run_trajectory(model, input_ids: torch.Tensor, runtime: _LCTCRuntime | None
     state, metadata = _prepare_loop_inputs(model, input_ids)
     entries, outputs = [], []
     with _activate_runtime(runtime):
-        for loop_id in range(int(model.model.total_ut_steps)):
+        for loop_id in range(configured_loop_count(model.config)):
             entries.append(state)
             state = _run_one_loop(model, state, loop_id, metadata)
             outputs.append(state)
@@ -389,7 +394,7 @@ def _run_trajectory(model, input_ids: torch.Tensor, runtime: _LCTCRuntime | None
 
 def _run_suffix(model, state: torch.Tensor, start_loop: int, metadata: _LoopMetadata) -> torch.Tensor:
     hidden = state
-    for loop_id in range(int(start_loop), int(model.model.total_ut_steps)):
+    for loop_id in range(int(start_loop), configured_loop_count(model.config)):
         hidden = _run_one_loop(model, hidden, loop_id, metadata)
     return model.lm_head(hidden)
 

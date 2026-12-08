@@ -134,7 +134,7 @@ def prepare_teacher_cache(model, tokenizer, sequences, config, device, logger):
                 # current block. A slow filesystem cannot consume unbounded RAM.
                 if len(writes) >= 2:
                     writes.popleft().result()
-                loop = int(kwargs.get("current_ut", counters.get(block_id, 0)))
+                loop = int(kwargs.get("current_ut", kwargs.get("loop_idx", counters.get(block_id, 0))))
                 counters[block_id] = loop + 1
                 hidden = args[0] if args else kwargs["hidden_states"]
                 pending[block_id] = (loop, hidden.detach().to("cpu", copy=True))

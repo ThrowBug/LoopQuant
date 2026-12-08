@@ -18,7 +18,23 @@ def detect_model_family(model_or_path: Any) -> str:
     model_type = str(getattr(getattr(model_or_path, "config", None), "model_type", "")).lower()
     if "ouro" in text or "ouro" in model_type:
         return "ouro"
-    raise ValueError("unable to identify a validated looped model family; pass --model-family ouro")
+    if "nanbeige" in text or model_type == "nanbeige":
+        return "nanbeige"
+    raise ValueError("unable to identify a supported looped model family")
+
+
+def configured_loop_count(config):
+    if config.model_type == "nanbeige":
+        return int(config.num_loops)
+    if config.model_type == "ouro":
+        return int(config.total_ut_steps)
+    raise ValueError(f"unsupported recurrent architecture: {config.model_type}")
+
+
+def nanbeige_block_inputs(core, hidden, attention_mask=None):
+    position = torch.arange(hidden.shape[1], device=hidden.device)
+    return dict(attention_mask=core._update_causal_mask(attention_mask, hidden, position, None, False),
+                position_ids=position.unsqueeze(0), cache_position=position, use_cache=False)
 
 
 def _patch_ouro_cache_compatibility(model: Any) -> bool:
@@ -55,8 +71,8 @@ def _patch_ouro_cache_compatibility(model: Any) -> bool:
 
 def register_loop_hooks(model: Any, model_family: str = "ouro") -> None:
     """Track the current recurrent invocation using Ouro's ``current_ut`` argument."""
-    if model_family.lower() != "ouro":
-        raise ValueError("only the validated Ouro adapter is included")
+    if model_family.lower() not in ("ouro", "nanbeige"):
+        raise ValueError(f"unsupported decoder family: {model_family}")
     core = getattr(model, "model", model)
     layers = getattr(core, "layers", None)
     if layers is None:
@@ -100,7 +116,7 @@ def load_looped_transformer(
     model_path: str | Path,
     *,
     num_loops: int,
-    model_family: str = "ouro",
+    model_family: str | None = None,
     device: str = "cuda:0",
     dtype: torch.dtype = torch.bfloat16,
     configure_context: bool = True,
@@ -111,13 +127,17 @@ def load_looped_transformer(
     source = str(path) if path.exists() else str(model_path)
     if not path.exists() and (path.is_absolute() or str(model_path).startswith((".", "~"))):
         raise FileNotFoundError(f"model checkpoint does not exist: {path}")
-    if model_family.lower() != "ouro":
-        raise ValueError("this public release validates Ouro-1.4B and Ouro-2.6B only")
     config = AutoConfig.from_pretrained(source, trust_remote_code=True)
-    if config.model_type != "ouro":
-        raise ValueError("the current model adapter supports Ouro only")
-    config.total_ut_steps = int(num_loops)
-    config.early_exit_threshold = 1.0
+    if model_family and model_family.lower() != config.model_type:
+        raise ValueError(f"requested {model_family} but checkpoint declares {config.model_type}")
+    if config.model_type == "ouro":
+        config.total_ut_steps = int(num_loops)
+        config.early_exit_threshold = 1.0
+    elif config.model_type == "nanbeige":
+        if config.num_loops != num_loops:
+            raise ValueError("requested loop count differs from the Nanbeige checkpoint")
+    else:
+        raise ValueError(f"unsupported recurrent architecture: {config.model_type}")
     tokenizer = AutoTokenizer.from_pretrained(source, trust_remote_code=True, use_fast=True)
     model = AutoModelForCausalLM.from_pretrained(
         source,
@@ -140,6 +160,19 @@ def configure_looped_model(model, num_loops: int, *, quantization_hooks=True) ->
     """Attach Ouro execution wrappers without rotating weights or changing bits."""
     if int(num_loops) <= 0:
         raise ValueError("num_loops must be positive")
+    if model.config.model_type == "nanbeige":
+        # Nanbeige4.2-3B repeats the entire decoder with one residual stream.
+        # LoopSplit, fused n-grams and cross-depth KV require different replay.
+        if (model.model._get_num_loops() != num_loops or model.model.ngram_embeddings is not None
+                or any(getattr(model.config, flag, False) for flag in
+                       ("enable_double_loop_split", "enable_hyper_connection", "enable_depth_attention",
+                        "loop_share_kv", "skip_loop_final_norm"))):
+            raise ValueError("expected the full-decoder recurrence of Nanbeige4.2-3B")
+        model.config.use_cache = False
+        model._loopquant_num_loops = int(num_loops)
+        if quantization_hooks:
+            register_loop_hooks(model, "nanbeige")
+        return
     _patch_ouro_cache_compatibility(model)
     model.config.total_ut_steps = int(num_loops)
     model.config.early_exit_threshold = 1.0

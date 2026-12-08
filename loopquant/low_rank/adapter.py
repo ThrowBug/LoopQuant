@@ -5,9 +5,13 @@ import inspect
 
 import torch
 
+from ..models import nanbeige_block_inputs
+
 
 def run_block(model, block, hidden, loop):
     core = model.model
+    if model.config.model_type == "nanbeige":
+        return block(hidden, loop_idx=int(loop), **nanbeige_block_inputs(core, hidden))[0]
     length = hidden.shape[1]
     position = torch.arange(length, device=hidden.device)
     kwargs = {"current_ut": int(loop), "use_cache": False, "past_key_value": None,

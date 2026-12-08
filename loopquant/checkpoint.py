@@ -16,7 +16,7 @@ from transformers.dynamic_module_utils import custom_object_save
 from .evaluation_results import save_json
 from .grouping import validate_group_size
 from .lctc import LoopConditionedCGB, apply_lctc_calibration
-from .models import configure_looped_model
+from .models import configure_looped_model, configured_loop_count
 from .quantization import QUANTIZATION_CONTEXT, QuantizedLinear, _RotatedRMSNorm
 
 
@@ -291,10 +291,8 @@ def load_quantized_checkpoint(path, *, device="cuda:0", num_loops=None):
         from .low_rank.checkpoint import load_checkpoint
         return load_checkpoint(directory, manifest, device=device)
     config = AutoConfig.from_pretrained(directory, trust_remote_code=True, local_files_only=True)
-    if config.model_type != "ouro":
-        raise ValueError("checkpoint format v1 supports Ouro only")
     loops, allocation = int(manifest["num_loops"]), manifest["allocation"]
-    if int(config.total_ut_steps) != loops:
+    if configured_loop_count(config) != loops:
         raise ValueError("checkpoint loop count conflicts with model config")
     # Restore buffers to the correct loop shape before creating QuantizedLinear.
     previous = (QUANTIZATION_CONTEXT.num_loops, QUANTIZATION_CONTEXT.current_loop,
