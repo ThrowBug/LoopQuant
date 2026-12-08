@@ -649,7 +649,7 @@ method:
   low_rank_input: full_precision    # quantized reproduces legacy branch inputs
   rotation: {enabled: false, block_size: 32, seed: 42}
   solver:
-    initialization: quantized_first # or low_rank_first
+    initialization: quantized_first # also low_rank_first or conditional_prefix
     weight_update: regression_gptq  # or residual_compensation
     iterations: 3
     damp_percent: 0.001
@@ -675,7 +675,18 @@ references stay fixed throughout this initialization pass. The first Q update
 still uses W0 as its `update` damping reference, then subsequent rounds use the
 previous accepted Q. Initialization adds one pass of weighted SVDs and does not
 count toward `iterations` or compete as a Q=0 candidate against the baseline.
-With `rank_step: 0`, either initialization choice follows the same quantization
+
+With `sharing: prefix` and `low_rank_input: full_precision`, set
+`solver.initialization: conditional_prefix` to fit each increment on the loops
+that use it. Each fit eliminates the continuous shared weight by conditional
+regression and holds previously fitted increments fixed. After the last group,
+the solver recovers a continuous shared weight to report its reconstruction
+loss. Iteration 1 fits and quantizes Q with the initialized increments fixed,
+then updates the prefix. Both rotation settings are supported: with rotation
+enabled, the main path uses rotated, quantized inputs and the prefix uses the
+original floating-point inputs.
+
+With `rank_step: 0`, all supported initialization choices follow the same quantization
 path. `iterations` must be positive. `loop_weights` is null for equal weights or
 a list of T positive weights, normalized once by the solver. The default remains
 `quantized_first`; switching initialization reuses teacher, clip and linear
@@ -758,7 +769,9 @@ values of the current whitened M, excluding the comparison-only baseline.
 logs across initialization and all iterations together; 0 prints every call.
 Per-linear `low_rank_solver.json` reports include `initialization_report` with
 `performed`, and, when applicable, its Q=0 `loss`, `per_loop_loss` and coordinate
-`updates`. `base_loss` remains the loss after the first Q update and before that
+`updates`. For `conditional_prefix`, it records `continuous_base_loss` and
+`per_loop_loss` with the recovered continuous shared weight. `base_loss`
+remains the loss after the first Q update and before that
 round's low-rank update, including any initialized low-rank correction.
 These options do not change rank. Small residual singular values do not by
 themselves demonstrate worse model quality.

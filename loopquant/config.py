@@ -216,8 +216,11 @@ class LoopQuantConfig:
         if method["channel_scaling"]["enabled"]:
             raise ValueError("low_rank channel_scaling is not implemented; keep enabled=false")
         solver = method["solver"]
-        if solver["initialization"] not in ("quantized_first", "low_rank_first"):
-            raise ValueError("solver.initialization must be quantized_first or low_rank_first")
+        if solver["initialization"] not in ("quantized_first", "low_rank_first", "conditional_prefix"):
+            raise ValueError("solver.initialization must be quantized_first, low_rank_first or conditional_prefix")
+        if solver["initialization"] == "conditional_prefix":
+            if method["sharing"] != "prefix" or method["low_rank_input"] != "full_precision":
+                raise ValueError("conditional_prefix requires prefix sharing and full_precision low-rank inputs")
         if solver["weight_update"] not in {"regression_gptq", "residual_compensation"}:
             raise ValueError("solver.weight_update must be regression_gptq or residual_compensation")
         if not _positive_integer(solver["iterations"]):

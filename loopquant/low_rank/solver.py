@@ -77,6 +77,37 @@ def low_rank_factors(cross, factor, rank, *, logger=None, label="", diagnostics=
     return a, b
 
 
+def _conditional_prefix(original, stats, weights, shared_cross, shared_factor, a, b, damp, *,
+                        logger, label, diagnostics):
+    """Initialize each suffix increment with the continuous shared weight eliminated.
+
+    The ridge on the shared weight is centered on the teacher weight. Each
+    subsequent group sees the preceding increments at their stored precision.
+    """
+    hx, xz, cx = _low_rank_statistics(stats)
+    remaining_z_cross = shared_cross.clone()
+    prefix = torch.zeros_like(original)
+    for group in range(len(a)):
+        coefficients = weights[group:, None, None]
+        suffix_h = (coefficients * hx[group:]).sum(0)
+        mixed = (coefficients * xz[group:]).sum(0)
+        projection = continuous_weight(mixed, shared_factor)
+        conditional_h = suffix_h - projection @ mixed.T
+        target = (coefficients * cx[group:]).sum(0) - prefix @ suffix_h
+        target -= remaining_z_cross @ projection.T
+        group_label = f"{label} phase=initialization prefix_group={group + 1}"
+        factor, _ = regularized_cholesky(conditional_h, damp, logger=logger, label=group_label)
+        right, left = low_rank_factors(target, factor, a[group].shape[0], logger=logger,
+                                       label=group_label, diagnostics=diagnostics)
+        a[group], b[group] = right.to(a[group].dtype), left.to(b[group].dtype)
+        right, left = a[group].double(), b[group].double()
+        prefix.addmm_(left, right)
+        remaining_z_cross.addmm_(left, right @ mixed, alpha=-1)
+        if logger is not None:
+            logger.info("[LowRank] %s completed", group_label)
+    return original + continuous_weight(remaining_z_cross, shared_factor)
+
+
 def _loop_factors(a, b, loop, sharing):
     """FP64 factors of the actual correction used by one recurrent loop."""
     if sharing == "independent":
@@ -301,8 +332,11 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
     if sharing not in ("independent", "prefix"):
         raise ValueError("sharing must be independent or prefix")
     initialization = options.get("initialization", "quantized_first")
-    if initialization not in ("quantized_first", "low_rank_first"):
-        raise ValueError("solver.initialization must be quantized_first or low_rank_first")
+    if initialization not in ("quantized_first", "low_rank_first", "conditional_prefix"):
+        raise ValueError("solver.initialization must be quantized_first, low_rank_first or conditional_prefix")
+    if initialization == "conditional_prefix":
+        if sharing != "prefix" or (rank and "input_cross" not in statistics):
+            raise ValueError("conditional_prefix requires prefix sharing and dual-input statistics")
     weight_update = options["weight_update"]
     if weight_update not in ("regression_gptq", "residual_compensation"):
         raise ValueError("solver.weight_update must be regression_gptq or residual_compensation")
@@ -413,7 +447,18 @@ def solve_linear(weight, statistics, *, rank, options, bits=4, group_size: Group
                                  "per_loop_loss": initial_per_loop, "updates": updates}
         if logger is not None:
             logger.info("[LowRank] %s phase=initialization completed loss=%.6g", label, initial_loss)
-    # Q=0 above is temporary; the first Q-update ridge reference remains FP W0.
+    elif initialization == "conditional_prefix" and rank:
+        continuous_base = _conditional_prefix(
+            original, stats, weights, shared_cross, shared_factor, a, b, options["damp_percent"],
+            logger=logger, label=label, diagnostics=svd_diagnostics)
+        initial_loss, per_loop = reconstruction_loss(
+            continuous_base, a, b, stats, weights, reference=original, sharing=sharing)
+        del continuous_base
+        initialization_report = {"performed": True, "continuous_base_loss": initial_loss,
+                                 "per_loop_loss": per_loop}
+        if logger is not None:
+            logger.info("[LowRank] %s phase=initialization completed continuous_base_loss=%.6g", label, initial_loss)
+    # The first Q update uses the initialized factors and the FP W0 ridge reference.
     # Only completed Q/L rounds compete against the common baseline candidate.
     reference, history, previous_loss = original, [], None
     for iteration in range(1, options["iterations"] + 1):
