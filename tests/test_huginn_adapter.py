@@ -60,8 +60,12 @@ def test_six_step_native_equivalence(native):
         torch.testing.assert_close(native(tokens).logits, expected, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize("algorithm", ["loopquant", "low_rank"])
-def test_raven_both_quantizers_and_reload(native, tmp_path, algorithm):
+@pytest.mark.parametrize("algorithm,device", [
+    ("loopquant", "cpu"), ("low_rank", "cpu"),
+    pytest.param("low_rank", "cuda:0", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+])
+def test_raven_both_quantizers_and_reload(native, tmp_path, algorithm, device):
+    native = native.to(device)
     teacher = deepcopy(native)
     configure_looped_model(native, 6, quantization_hooks=algorithm == "loopquant")
     configure_looped_model(teacher, 6)
@@ -73,7 +77,7 @@ def test_raven_both_quantizers_and_reload(native, tmp_path, algorithm):
     config.calibration.update(cache_dir=str(tmp_path / "cache"), num_samples=2, sequence_length=4, batch_size=1)
     if algorithm == "low_rank":
         config.method["solver"]["iterations"] = 1
-        result = LowRankPipeline(config, device="cpu").run(native, tokenizer, tokens)
+        result = LowRankPipeline(config, device=device).run(native, tokenizer, tokens)
         records = result.stage_summaries["low_rank_solver"]["linears"]
         assert [(r["block"], len(r["rank_schedule"])) for r in records] == (
             [(0, 1)] * 7 + [(1, 6)] + [(2, 6)] * 7 + [(3, 1)] * 7)
@@ -86,9 +90,9 @@ def test_raven_both_quantizers_and_reload(native, tmp_path, algorithm):
     snapshot = tmp_path / "checkpoint"
     with torch.no_grad():
         torch.manual_seed(12)
-        expected = native(tokens).logits
+        expected = native(tokens.to(device)).logits
     save_quantized_checkpoint(native, tokenizer, snapshot, quantization_config=config.to_dict())
-    restored, _ = load_quantized_checkpoint(snapshot, device="cpu", num_loops=6)
+    restored, _ = load_quantized_checkpoint(snapshot, device=device, num_loops=6)
     with torch.no_grad():
         torch.manual_seed(12)
-        torch.testing.assert_close(restored(tokens).logits, expected, rtol=0, atol=0)
+        torch.testing.assert_close(restored(tokens.to(device)).logits, expected, rtol=0, atol=0)

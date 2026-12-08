@@ -22,7 +22,8 @@ def test_conditional_prefix_rejects_incompatible_config(sharing, branch_input):
 
 
 @pytest.mark.parametrize("rotate", [False, True])
-def test_first_quantized_step_matches_conditional_token_regression(monkeypatch, caplog, rotate):
+@pytest.mark.parametrize("stream", [False, True])
+def test_first_quantized_step_matches_conditional_token_regression(monkeypatch, caplog, rotate, stream):
     gen = torch.Generator().manual_seed(812)
     loops, count, width, out, rank = 3, 144, 128, 8, 2
     dtype = torch.float64
@@ -91,7 +92,8 @@ def test_first_quantized_step_matches_conditional_token_regression(monkeypatch, 
     with caplog.at_level(logging.INFO):
         _, _, _, report = solver.solve_linear(
             reference, stats, rank=rank, options=options, group_size=128, sharing="prefix",
-            logger=logging.getLogger(__name__), rotation={"enabled": rotate, "block_size": 32, "seed": 42})
+            logger=logging.getLogger(__name__), rotation={"enabled": rotate, "block_size": 32, "seed": 42},
+            stream_statistics=stream)
     svd_logs = [message for message in caplog.messages if "singular_values=" in message]
     assert len(svd_logs) == 1
     assert "phase=initialization prefix_group=1" in svd_logs[0]
